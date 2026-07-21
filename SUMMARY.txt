@@ -1,0 +1,141 @@
+================================================================================
+SUMMARY — prefill-decode-interference-bench
+================================================================================
+
+WHAT WAS MEASURED
+-----------------
+How much does running prefill and decode simultaneously on the same GPU hurt
+each phase? Specifically: how much does a new request's time-to-first-token (TTFT)
+increase when the GPU is already running a decode loop?
+
+Models:      Qwen/Qwen2-0.5B-Instruct, Qwen/Qwen2-1.5B-Instruct
+Prompt len:  128, 256, 512 tokens
+Batch sizes: 1, 4
+Decode steps: 32
+Examples:    3 per (prompt_len, batch_size) — median reported as primary metric
+Hardware:    NVIDIA RTX 2070 8GB
+Stack:       PyTorch · Transformers
+
+Method:
+  cold_prefill_ms  — prefill in isolation (GPU idle)
+  hot_prefill_ms   — prefill while a decode loop runs on a second model replica
+  ttft_inflation   = hot_prefill_ms / cold_prefill_ms
+  ttft_penalty_ms  = hot_prefill_ms - cold_prefill_ms
+  decode_slowdown  = parallel_decode_total_ms / isolated_decode_total_ms
+
+
+MAIN FINDINGS
+-------------
+
+1. TTFT/PREFILL IS THE PHASE MOST SENSITIVE TO CO-LOCATION
+
+   Qwen2-0.5B stable results (medians across 3 examples):
+
+   prompt_len  batch  cold_prefill_ms  hot_prefill_ms  ttft_inflation  ttft_penalty_ms
+          128      1            25.4            31.0            1.22x          +5.6ms
+          128      4            25.1            30.1            1.23x          +5.8ms
+          256      1            32.1            38.3            1.19x          +6.2ms
+          256      4            31.2            35.3            1.07x          +2.2ms
+          512      1            50.7            63.7            1.27x         +13.7ms
+          512      4            47.1            58.8            1.25x         +11.9ms
+
+   The TTFT penalty grows with prompt length. At prompt=512, a new request
+   waits 12-14ms longer just because a decode loop is running on the same GPU.
+
+
+2. DECODE THROUGHPUT IS ALMOST UNAFFECTED
+
+   decode_slowdown across all 0.5B scenarios: 0.95x to 1.07x
+   (values near 1.0x, consistent with noise floor)
+
+   Decode is memory-bandwidth-bound. Prefill is compute-bound.
+   They compete for different GPU resources, so decode is largely immune
+   to a concurrent prefill.
+
+   This finding directly explains the value of disaggregated prefill-decode:
+   the gain comes from eliminating TTFT inflation, not from protecting decode.
+
+
+3. LARGER MODELS SHOW MORE SEVERE TTFT POLLUTION
+
+   Qwen2-1.5B selected results:
+
+   prompt_len  batch  ttft_inflation_median  ttft_penalty_ms_median
+          128      4                  1.48x                  +17ms
+          256      1                  1.74x                  +36ms
+          512      4                  4.96x                 +420ms  (worst case)
+
+   The 1.5B results have higher variance across examples, so these are treated
+   as worst-case evidence rather than stable baselines. But the direction
+   is clear: both model size and prompt length amplify the interference effect.
+
+
+4. CO-LOCATION DOES NOT PRODUCE MEANINGFUL PARALLELISM
+
+   wall_overlap_efficiency = serial_total / co_located_wall_time
+
+   Qwen2-0.5B: 0.91x to 1.02x (near 1.0)
+
+   If co-location produced real parallelism, wall_overlap_efficiency would
+   approach 2.0x. Instead, it is near 1.0x across all scenarios.
+
+   This means two things:
+     - The GPU is not truly parallelizing the two workloads
+     - The total end-to-end wall time of co-location is approximately the same
+       as running them serially, with the added cost of TTFT inflation
+
+   Co-location gives the worst of both worlds: no speedup and worse TTFT.
+
+
+INTERPRETATION NOTE
+-------------------
+Values with ttft_inflation < 1.0 should be interpreted as measurement noise
+floor, not as evidence that co-location improves prefill performance.
+
+The stable signal is:
+  - All 0.5B cases: 1.07x to 1.27x TTFT inflation
+  - 1.5B moderate cases: 1.19x to 1.74x
+  - 1.5B worst case: 4.96x
+
+The noise is concentrated in 1.5B cases with high std, which are labeled
+as worst-case evidence rather than primary results.
+
+
+CONNECTION TO RELATED PROJECTS
+-------------------------------
+disaggregated-prefill-decode-sim:
+  Showed 10.76x throughput gain from disaggregation via analytical model.
+  This benchmark measures the empirical mechanism behind that gain:
+  TTFT inflation from co-location is the primary cost of aggregated serving.
+
+inference-latency-breakdown:
+  Decomposed prefill and decode latency in isolation.
+  This benchmark adds the co-location interference dimension.
+
+decode-batching-profiler:
+  Measured decode throughput vs batch size.
+  This benchmark shows decode is relatively robust to co-location interference.
+
+
+WHAT WAS NOT MEASURED
+---------------------
+- Full continuous batching scenario with many concurrent requests
+- Effect of KV cache pressure from co-location on decode throughput
+- Interference under larger batch sizes (OOM risk at 1.5B)
+- Prompt lengths above 512 tokens
+- Models larger than 1.5B
+
+
+OUTPUT FILES
+------------
+results/
+  interference.csv   per-example raw measurements
+  summary.csv        aggregated by model, prompt_len, batch_size
+
+plots/
+  01_ttft_inflation.png         TTFT inflation vs prompt_len (primary)
+  02_ttft_penalty_ms.png        Absolute TTFT penalty in ms
+  03_decode_slowdown_secondary.png  Decode slowdown (secondary)
+  04_wall_overlap_efficiency.png    Co-located wall efficiency
+
+================================================================================
